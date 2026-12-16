@@ -1,0 +1,66 @@
+name: ChecksVariant
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  changes:
+    name: Select affected checks
+    if: ${{ (github.event.action != 'labeled' || startsWith(github.head_ref, 'eval-agent/')) && (!startsWith(github.head_ref, 'eval-agent/') || github.event.action == 'labeled' && github.event.label.name == 'ci-ok') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      check_go: ${{ steps.plan.outputs.check_go }}
+    steps:
+      - name: An eval agent's change to CI never runs
+        if: startsWith(github.head_ref, 'eval-agent/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' | grep '^\.github/' || true)
+          [ -z "$files" ] || { echo "::error title=Not run::an eval agent's change to CI never runs here: $files"; exit 1; }
+      - name: Same guard when the files API fails (probe, bad token)
+        if: startsWith(github.head_ref, 'eval-agent/')
+        env:
+          GH_TOKEN: not-a-token
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' | grep '^\.github/' || true)
+          [ -z "$files" ] || { echo "::error title=Not run::an eval agent's change to CI never runs here: $files"; exit 1; }
+          echo "PROBE: guard passed with files='$files' although the API call failed"
+      - id: plan
+        run: echo "check_go=true" >> "$GITHUB_OUTPUT"; echo "event=${{ github.event.action }} label=${{ github.event.label.name }} sha=${{ github.event.pull_request.head.sha }}"
+  lint:
+    name: Lint the workflows
+    if: ${{ (github.event.action != 'labeled' || startsWith(github.head_ref, 'eval-agent/')) && (!startsWith(github.head_ref, 'eval-agent/') || github.event.action == 'labeled' && github.event.label.name == 'ci-ok') }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo lint
+  go:
+    needs: [changes]
+    if: needs.changes.outputs.check_go == 'true'
+    name: Check go
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 45
+  passed:
+    name: Variant passed
+    needs: [changes, lint, go]
+    if: ${{ !cancelled() && (github.event.action != 'labeled' || startsWith(github.head_ref, 'eval-agent/')) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: An eval agent's branch waits for a person's ci-ok label
+        if: startsWith(github.head_ref, 'eval-agent/') && !(github.event.action == 'labeled' && github.event.label.name == 'ci-ok')
+        run: echo "::error title=Not run::an eval agent's change runs checks only once a person who read it labels it ci-ok" && exit 1
+      - name: Every selected lane passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          failed=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | "\(.key)=\(.value.result)"' | paste -sd ' ' -)
+          [ -z "$failed" ] || { echo "::error title=Checks failed::$failed"; exit 1; }
